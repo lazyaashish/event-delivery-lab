@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from event_lab import Conflict, Lab
+from event_lab import Conflict, Lab, ReplayInvariantError, recovery_replay
 
 
 class LabTest(unittest.TestCase):
@@ -114,6 +114,27 @@ class LabTest(unittest.TestCase):
         self.assertEqual(self.lab.snapshot(),before)
         invalid = subprocess.run(cmd[:-1]+["0"],capture_output=True,text=True,check=False)
         self.assertEqual(invalid.returncode,2)
+
+    def test_recovery_checkpoint_and_comparison(self):
+        result = recovery_replay(self.path)
+        self.assertEqual(result["checkpoint"]["effects"],[{"event_id":"recover-a","topic":"library-tour"}])
+        self.assertEqual([(e["status"],e["attempts"],e["due_at"]) for e in result["checkpoint"]["events"]],
+                         [("done",1,0),("pending",1,5),("pending",1,5)])
+        self.assertEqual(self.lab.snapshot(),{key:result[key] for key in ("effects","events")})
+        with self.assertRaisesRegex(ReplayInvariantError,"fresh database"):
+            recovery_replay(self.path)
+
+    def test_recovery_cli_reopens_and_finishes_due_work(self):
+        script = Path(__file__).with_name("event_lab.py")
+        cmd = [sys.executable,script,self.path,"--recovery-replay"]
+        result = json.loads(subprocess.check_output(cmd,text=True))
+        self.assertEqual(result["next_due_after_reopen"],5)
+        self.assertEqual([(s["event_id"],s["now"],s["attempt"],s["status"]) for s in result["steps_after_reopen"]],
+                         [("recover-b",5,2,"done"),("recover-c",5,2,"pending"),("recover-c",13,3,"dead")])
+        self.assertTrue(result["matches_uninterrupted"])
+        self.assertEqual(len(result["effects"]),2)
+        incompatible = subprocess.run(cmd+["--load-replay","40"],capture_output=True,text=True)
+        self.assertEqual(incompatible.returncode,2)
 
 
 if __name__ == "__main__":

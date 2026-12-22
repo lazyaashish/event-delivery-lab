@@ -69,3 +69,22 @@ conflicts; the run commits 90 attempts, 30 successful effects and 10 dead
 events. Replay yields 80 duplicates and 8 conflicts, with no new attempts
 or effects. This assistant-authored deterministic workload tests accounting
 and correctness, not speed, throughput or production behavior.
+
+### Recover an interrupted schedule
+
+```sh
+python3 event_lab.py ./new-recovery.sqlite --recovery-replay
+```
+
+Use a fresh or empty database. This separate synthetic scenario commits the
+three first attempts at tick 0 and closes SQLite before retries can run.
+It reopens the file, checks the persisted pending schedule and tests that
+tick 4 cannot start either retry. At tick 5 one event succeeds and the
+other is rescheduled; the latter exhausts retries at tick 13. The command
+compares both the full attempt trace and final database snapshot with an
+uninterrupted in-memory run of the same fixture. It reports two effects
+and one dead event, with no duplicate effect.
+
+This checks recovery across a clean close at a committed boundary, not an
+abrupt process crash, interrupted SQLite write, or power loss. It requires
+no real clock, network access or external notification.

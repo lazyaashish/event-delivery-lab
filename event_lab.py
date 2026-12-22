@@ -201,14 +201,85 @@ def load_replay(path, count):
             "effects":len(final["effects"]),"replay_attempts":0,"replay_changed_state":False}
 
 
+def recovery_replay(path):
+    """Checkpoint after committed attempts, reopen, and compare with a control."""
+    fixtures = [("recover-a","library-tour"),("recover-b","open-lab"),("recover-c","club-fair")]
+
+    def prime(lab):
+        for event_id,topic in fixtures:
+            lab.ingest(event_id,topic)
+
+    def inject(event_id,attempt):
+        return event_id == "recover-c" or (event_id == "recover-b" and attempt == 1)
+
+    def run_until_idle(lab, now):
+        trace = []
+        while (due := lab.next_due()) is not None:
+            if len(trace) >= len(fixtures) * MAX_ATTEMPTS:
+                raise ReplayInvariantError("Recovery attempt bound exceeded")
+            now = max(now,due)
+            step = lab.step(inject,now=now)
+            if step is None:
+                raise ReplayInvariantError("Expected a due recovery step")
+            trace.append(step)
+        return trace
+
+    lab = Lab(path)
+    try:
+        if lab.snapshot()["events"]:
+            raise ReplayInvariantError("Recovery replay requires a fresh database")
+        prime(lab)
+        # Run only the three first attempts, then interrupt before either retry.
+        before = [lab.step(inject,now=0) for _ in fixtures]
+        checkpoint = lab.snapshot()
+        first_due = lab.next_due()
+        if first_due != BASE_DELAY or len(checkpoint["effects"]) != 1:
+            raise ReplayInvariantError("Unexpected recovery checkpoint")
+    finally:
+        lab.close()
+
+    lab = Lab(path)
+    try:
+        if lab.snapshot() != checkpoint or lab.next_due() != first_due:
+            raise ReplayInvariantError("Checkpoint changed after reopen")
+        if lab.step(inject,now=first_due-1) is not None or lab.snapshot() != checkpoint:
+            raise ReplayInvariantError("Retry ran before persisted due time")
+        after = run_until_idle(lab,first_due)
+        recovered = lab.snapshot()
+    finally:
+        lab.close()
+
+    control = Lab(":memory:")
+    try:
+        prime(control)
+        uninterrupted = run_until_idle(control,0)
+        if recovered != control.snapshot() or before+after != uninterrupted:
+            raise ReplayInvariantError("Recovered run diverged from uninterrupted control")
+    finally:
+        control.close()
+
+    return {"mode":"synthetic recovery; no notifications sent",
+            "checkpoint":checkpoint,"next_due_after_reopen":first_due,
+            "steps_before_close":before,"steps_after_reopen":after,
+            "matches_uninterrupted":True,**recovered}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("database",type=Path,help="local demo SQLite file; re-run to replay")
-    parser.add_argument("--load-replay",type=int,metavar="COUNT",
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--load-replay",type=int,metavar="COUNT",
                         help="run bounded synthetic correctness workload in a fresh database (1..1000)")
+    scenarios.add_argument("--recovery-replay",action="store_true",
+                           help="verify a mid-schedule close and reopen in a fresh database")
     args = parser.parse_args()
     try:
-        result = demo(args.database) if args.load_replay is None else load_replay(args.database,args.load_replay)
+        if args.recovery_replay:
+            result = recovery_replay(args.database)
+        elif args.load_replay is not None:
+            result = load_replay(args.database,args.load_replay)
+        else:
+            result = demo(args.database)
     except (ValueError, ReplayInvariantError) as exc:
         parser.exit(2,str(exc)+"\n")
     print(json.dumps(result,indent=2))
