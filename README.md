@@ -30,6 +30,23 @@ This demonstrates an **exactly-once database effect for completed events**
 inside one SQLite database, not exactly-once network delivery or guaranteed
 success for dead events. An interrupted, incomplete transaction does not
 consume a committed attempt. Retry limits apply to recorded failures, not
-repeated process crashes. This local simulator has no queue scheduling,
-backoff, external side effect, or distributed coordination. It does not
+repeated process crashes. This local simulator has no wall-clock daemon, external side effect, or distributed coordination. It does not
 demonstrate crash behavior under power loss or filesystem failure.
+
+
+### Deterministic retry schedule
+
+`Lab.step(now=...)` accepts a nonnegative integer simulated clock tick and
+runs at most one pending event whose persisted `due_at <= now`. The caller
+supplies monotonic ticks; no wall clock is read. Ready work is ordered by
+due time and then ID. Newly ingested work (and pending work migrated from
+the original demo schema) starts due immediately.
+
+After each nonterminal injected failure, the attempt and next due tick
+commit in the same SQLite transaction: 5 ticks after the first attempt and
+8 after the second (exponential delay capped at 8). The third failure is
+terminal. Clock ticks are logical units, not elapsed or measured time. The
+CLI advances directly to the next due tick rather than sleeping or polling;
+`next_due()` returns `None` when no work remains. Reopening the database
+preserves the schedule. A real worker would wait for the earliest due time
+or be woken by new work; no such worker is simulated here.

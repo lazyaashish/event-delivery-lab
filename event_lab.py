@@ -7,13 +7,16 @@ import re
 import sqlite3
 
 MAX_ATTEMPTS = 3
+BASE_DELAY = 5
+MAX_DELAY = 8
 TOPICS = frozenset({"library-tour", "open-lab", "club-fair"})
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
     event_id TEXT PRIMARY KEY NOT NULL,
     topic TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 3),
-    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','done','dead'))
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','done','dead')),
+    due_at INTEGER NOT NULL DEFAULT 0 CHECK(due_at >= 0)
 );
 CREATE TABLE IF NOT EXISTS effects (
     event_id TEXT PRIMARY KEY NOT NULL REFERENCES events(event_id),
@@ -35,6 +38,11 @@ class Lab:
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript(SCHEMA)
+        with self._transaction():
+            columns = {column[1] for column in self.db.execute("PRAGMA table_info(events)")}
+            if "due_at" not in columns:
+                # Prior demo databases had no delay; their pending work is due immediately.
+                self.db.execute("ALTER TABLE events ADD COLUMN due_at INTEGER NOT NULL DEFAULT 0 CHECK(due_at >= 0)")
 
     @contextmanager
     def _transaction(self):
@@ -58,10 +66,16 @@ class Lab:
             self.db.execute("INSERT INTO events(event_id,topic) VALUES (?,?)", (event_id,topic))
             return "inserted"
 
-    def step(self, inject=lambda event_id, attempt: False):
+    def next_due(self):
+        return self.db.execute("SELECT MIN(due_at) FROM events WHERE status = 'pending'").fetchone()[0]
+
+    def step(self, inject=lambda event_id, attempt: False, *, now=0):
+        if type(now) is not int or not 0 <= now <= (1 << 63) - 1 - MAX_DELAY:
+            raise ValueError("Expected a nonnegative integer clock tick within SQLite range")
         with self._transaction():
             selected = self.db.execute(
-                "SELECT event_id,topic,attempts FROM events WHERE status = 'pending' ORDER BY event_id LIMIT 1"
+                "SELECT event_id,topic,attempts FROM events WHERE status = 'pending' AND due_at <= ? "
+                "ORDER BY due_at,event_id LIMIT 1", (now,)
             ).fetchone()
             if not selected:
                 return None
@@ -78,13 +92,14 @@ class Lab:
             else:
                 status = "done"
             self.db.execute("RELEASE effect_step")
-            self.db.execute("UPDATE events SET status = ?,attempts = ? WHERE event_id = ?",
-                            (status,attempt,event_id))
-            return {"event_id":event_id,"attempt":attempt,"status":status}
+            due_at = now + min(BASE_DELAY * (2 ** (attempt-1)), MAX_DELAY) if status == "pending" else 0
+            self.db.execute("UPDATE events SET status = ?,attempts = ?,due_at = ? WHERE event_id = ?",
+                            (status,attempt,due_at,event_id))
+            return {"event_id":event_id,"attempt":attempt,"status":status,"now":now,"next_due":due_at if status == "pending" else None}
 
     def snapshot(self):
-        events = [dict(zip(("event_id","status","attempts"), r)) for r in self.db.execute(
-            "SELECT event_id,status,attempts FROM events ORDER BY event_id")]
+        events = [dict(zip(("event_id","status","attempts","due_at"), r)) for r in self.db.execute(
+            "SELECT event_id,status,attempts,due_at FROM events ORDER BY event_id")]
         effects = [dict(zip(("event_id","topic"), r)) for r in self.db.execute(
             "SELECT event_id,topic FROM effects ORDER BY event_id")]
         return {"events":events,"effects":effects}
@@ -101,7 +116,13 @@ def demo(path):
             ("evt-c","club-fair"),("evt-b","open-lab")
         ]]
         steps = []
-        while step := lab.step(lambda eid, attempt: eid == "evt-c" or (eid == "evt-b" and attempt == 1)):
+        now = 0
+        inject = lambda eid, attempt: eid == "evt-c" or (eid == "evt-b" and attempt == 1)
+        while (due := lab.next_due()) is not None:
+            now = max(now,due)
+            step = lab.step(inject,now=now)
+            if step is None:
+                break
             steps.append(step)
         return {"mode":"synthetic simulation; no notifications sent","ingest":arrivals,
                 "steps":steps,**lab.snapshot()}
