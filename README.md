@@ -50,3 +50,22 @@ CLI advances directly to the next due tick rather than sleeping or polling;
 `next_due()` returns `None` when no work remains. Reopening the database
 preserves the schedule. A real worker would wait for the earliest due time
 or be woken by new work; no such worker is simulated here.
+
+### Synthetic load/replay correctness run
+
+```sh
+python3 event_lab.py ./new-load.sqlite --load-replay 40
+```
+
+Use a new or empty demo database and choose 1–1,000 IDs. Each ID is submitted
+twice with the same topic; every fifth ID also has a conflicting topic.
+Four repeating scenarios succeed on attempt 1, 2, or 3, or die at attempt 3.
+The tool checks each final status, attempt count and effect against that
+fixture, closes and reopens SQLite, and replays the same arrivals. It checks
+that no work is scheduled and the persisted state does not change.
+
+With 40 IDs: initial ingestion yields 40 inserts, 40 duplicates, 8
+conflicts; the run commits 90 attempts, 30 successful effects and 10 dead
+events. Replay yields 80 duplicates and 8 conflicts, with no new attempts
+or effects. This assistant-authored deterministic workload tests accounting
+and correctness, not speed, throughput or production behavior.

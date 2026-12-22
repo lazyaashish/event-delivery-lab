@@ -97,6 +97,24 @@ class LabTest(unittest.TestCase):
         self.assertEqual(again["steps"],[])
         self.assertEqual(again["effects"],first["effects"])
 
+    def test_load_replay_cli_exact_counts_and_fresh_database_guard(self):
+        script = Path(__file__).with_name("event_lab.py")
+        cmd = [sys.executable,script,self.path,"--load-replay","40"]
+        report = json.loads(subprocess.check_output(cmd,text=True))
+        self.assertEqual(report["initial_ingest"],{"inserted":40,"duplicate":40,"conflict":8})
+        self.assertEqual(report["replay_ingest"],{"inserted":0,"duplicate":80,"conflict":8})
+        self.assertEqual((report["done"],report["dead"],report["effects"],report["attempts"]),(30,10,30,90))
+        self.assertEqual(report["replay_attempts"],0)
+        self.assertFalse(report["replay_changed_state"])
+        self.assertEqual(len(self.lab.snapshot()["effects"]),30)
+        before = self.lab.snapshot()
+        second = subprocess.run(cmd,capture_output=True,text=True,check=False)
+        self.assertEqual(second.returncode,2)
+        self.assertIn("requires a fresh database",second.stderr)
+        self.assertEqual(self.lab.snapshot(),before)
+        invalid = subprocess.run(cmd[:-1]+["0"],capture_output=True,text=True,check=False)
+        self.assertEqual(invalid.returncode,2)
+
 
 if __name__ == "__main__":
     unittest.main()

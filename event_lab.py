@@ -130,11 +130,88 @@ def demo(path):
         lab.close()
 
 
+class ReplayInvariantError(Exception):
+    """The synthetic workload did not produce the expected database state."""
+
+
+def load_replay(path, count):
+    """Generate a deterministic correctness workload, not a timing benchmark."""
+    if type(count) is not int or not 1 <= count <= 1000:
+        raise ValueError("Load replay count must be in 1..1000")
+    topics = tuple(sorted(TOPICS))
+    fixtures = [(f"load-{i:04d}", topics[i % len(topics)]) for i in range(count)]
+
+    def require(condition, message):
+        if not condition:
+            raise ReplayInvariantError(message)
+
+    def submit(lab):
+        seen = {"inserted":0,"duplicate":0,"conflict":0}
+        for i, (eid, topic) in enumerate(fixtures):
+            seen[lab.ingest(eid,topic)] += 1
+            seen[lab.ingest(eid,topic)] += 1
+            if i % 5 == 0:
+                try:
+                    lab.ingest(eid,topics[(i+1) % len(topics)])
+                except Conflict:
+                    seen["conflict"] += 1
+        return seen
+
+    def inject(eid, attempt):
+        scenario = int(eid.rsplit("-",1)[1]) % 4
+        return scenario == 3 or attempt <= scenario
+
+    lab = Lab(path)
+    try:
+        require(not lab.snapshot()["events"], "Load replay requires a fresh database")
+        initial = submit(lab)
+        now = attempts = 0
+        max_steps = count * MAX_ATTEMPTS
+        while (due := lab.next_due()) is not None:
+            require(attempts < max_steps, "Attempt bound exceeded")
+            now = max(now,due)
+            require(lab.step(inject,now=now) is not None, "Scheduled work did not run")
+            attempts += 1
+        final = lab.snapshot()
+    finally:
+        lab.close()
+
+    expected_events, expected_effects = [], []
+    for i, (eid, topic) in enumerate(fixtures):
+        status, tries = (("done",1),("done",2),("done",3),("dead",3))[i % 4]
+        expected_events.append({"event_id":eid,"status":status,"attempts":tries,"due_at":0})
+        if status == "done":
+            expected_effects.append({"event_id":eid,"topic":topic})
+    conflicts = (count+4)//5
+    require(initial == {"inserted":count,"duplicate":count,"conflict":conflicts}, "Unexpected initial ingestion totals")
+    require(final == {"events":expected_events,"effects":expected_effects}, "Unexpected terminal state or effect")
+    require(attempts == sum(row["attempts"] for row in expected_events), "Unexpected attempt count")
+
+    lab = Lab(path)
+    try:
+        replay = submit(lab)
+        require(replay == {"inserted":0,"duplicate":2*count,"conflict":conflicts}, "Unexpected replay ingestion totals")
+        require(lab.next_due() is None and lab.step(now=now) is None, "Replay scheduled work")
+        require(lab.snapshot() == final, "Replay changed persisted state")
+    finally:
+        lab.close()
+    return {"mode":"synthetic load/replay; no notifications sent","unique_events":count,
+            "initial_ingest":initial,"replay_ingest":replay,"attempts":attempts,
+            "done":len(expected_effects),"dead":count-len(expected_effects),
+            "effects":len(final["effects"]),"replay_attempts":0,"replay_changed_state":False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("database",type=Path,help="local demo SQLite file; re-run to replay")
+    parser.add_argument("--load-replay",type=int,metavar="COUNT",
+                        help="run bounded synthetic correctness workload in a fresh database (1..1000)")
     args = parser.parse_args()
-    print(json.dumps(demo(args.database),indent=2))
+    try:
+        result = demo(args.database) if args.load_replay is None else load_replay(args.database,args.load_replay)
+    except (ValueError, ReplayInvariantError) as exc:
+        parser.exit(2,str(exc)+"\n")
+    print(json.dumps(result,indent=2))
 
 
 if __name__ == "__main__":
