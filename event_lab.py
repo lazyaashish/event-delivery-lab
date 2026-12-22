@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
+import sys
 
 MAX_ATTEMPTS = 3
 BASE_DELAY = 5
@@ -264,6 +266,58 @@ def recovery_replay(path):
             "matches_uninterrupted":True,**recovered}
 
 
+def process_abort_replay(path):
+    """Abort a dedicated fixture subprocess inside its uncommitted transaction."""
+    path = Path(path).resolve()
+    lab = Lab(path)
+    try:
+        if lab.snapshot()["events"]:
+            raise ReplayInvariantError("Process abort replay requires a fresh database")
+        lab.ingest("abort-a","library-tour")
+        before = lab.snapshot()
+    finally:
+        lab.close()
+
+    child_code = """
+import os
+import sys
+from event_lab import Lab
+
+def abort_after_effect(event_id, attempt):
+    if event_id != "abort-a" or attempt != 1:
+        raise RuntimeError("Unexpected abort fixture")
+    os._exit(77)
+
+Lab(sys.argv[1]).step(abort_after_effect)
+"""
+    try:
+        child = subprocess.run([sys.executable, "-c", child_code, str(path)],
+                               cwd=Path(__file__).resolve().parent,
+                               capture_output=True, timeout=10, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise ReplayInvariantError("Synthetic abort subprocess timed out") from exc
+    if child.returncode != 77:
+        raise ReplayInvariantError("Synthetic subprocess did not reach the controlled failpoint")
+
+    lab = Lab(path)
+    try:
+        reopened = lab.snapshot()
+        if reopened != before or reopened["effects"] or lab.next_due() != 0:
+            raise ReplayInvariantError("Reopened database retained an uncommitted change")
+        completed = lab.step(now=0)
+        final = lab.snapshot()
+        if (completed is None or completed["attempt"] != 1 or completed["status"] != "done"
+                or final["effects"] != [{"event_id":"abort-a","topic":"library-tour"}]
+                or lab.ingest("abort-a","library-tour") != "duplicate"
+                or lab.step(now=0) is not None or lab.snapshot() != final):
+            raise ReplayInvariantError("Recovery did not preserve the one-effect boundary")
+    finally:
+        lab.close()
+
+    return {"mode":"synthetic process abort; no notifications sent","child_exit":child.returncode,
+            "snapshot_after_abort":reopened,"completed":completed,"duplicate_replay_unchanged":True,**final}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("database",type=Path,help="local demo SQLite file; re-run to replay")
@@ -272,9 +326,13 @@ def main():
                         help="run bounded synthetic correctness workload in a fresh database (1..1000)")
     scenarios.add_argument("--recovery-replay",action="store_true",
                            help="verify a mid-schedule close and reopen in a fresh database")
+    scenarios.add_argument("--process-abort-replay",action="store_true",
+                           help="abort a demo subprocess inside a transaction, then recover")
     args = parser.parse_args()
     try:
-        if args.recovery_replay:
+        if args.process_abort_replay:
+            result = process_abort_replay(args.database)
+        elif args.recovery_replay:
             result = recovery_replay(args.database)
         elif args.load_replay is not None:
             result = load_replay(args.database,args.load_replay)

@@ -88,3 +88,20 @@ and one dead event, with no duplicate effect.
 This checks recovery across a clean close at a committed boundary, not an
 abrupt process crash, interrupted SQLite write, or power loss. It requires
 no real clock, network access or external notification.
+
+### Abort a separate process before commit
+
+```sh
+python3 event_lab.py ./new-abort.sqlite --process-abort-replay
+```
+
+Use a fresh or empty SQLite demo file. The parent commits a synthetic pending
+event, then starts a dedicated Python subprocess. Inside that subprocess, the
+failpoint invokes `os._exit(77)` after the effect INSERT but before transaction
+commit. This deliberately bypasses Python cleanup; it affects only that demo
+subprocess. The parent checks its exit code, reopens the file, and verifies
+that there is no effect or committed attempt. The next run of the event is
+attempt 1, commits one effect, and duplicate replay does not change it.
+
+This tests an abrupt **process exit** before commit, not storage-failure or
+power-loss durability, and not any guarantee about network delivery.

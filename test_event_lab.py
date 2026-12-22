@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from event_lab import Conflict, Lab, ReplayInvariantError, recovery_replay
+from event_lab import Conflict, Lab, ReplayInvariantError, recovery_replay, process_abort_replay
 
 
 class LabTest(unittest.TestCase):
@@ -135,6 +135,21 @@ class LabTest(unittest.TestCase):
         self.assertEqual(len(result["effects"]),2)
         incompatible = subprocess.run(cmd+["--load-replay","40"],capture_output=True,text=True)
         self.assertEqual(incompatible.returncode,2)
+
+    def test_separate_process_abort_cli_and_persistence(self):
+        script = Path(__file__).with_name("event_lab.py")
+        cmd = [sys.executable,script,self.path,"--process-abort-replay"]
+        report = json.loads(subprocess.check_output(cmd,text=True,timeout=15))
+        self.assertEqual(report["child_exit"],77)
+        self.assertEqual(report["snapshot_after_abort"],{"effects":[],"events":[
+            {"event_id":"abort-a","status":"pending","attempts":0,"due_at":0}]})
+        self.assertEqual((report["completed"]["attempt"],report["completed"]["status"]),(1,"done"))
+        self.assertTrue(report["duplicate_replay_unchanged"])
+        self.assertEqual(self.lab.snapshot(),{k:report[k] for k in ("events","effects")})
+        self.assertEqual(len(report["effects"]),1)
+        with self.assertRaisesRegex(ReplayInvariantError,"fresh database"):
+            process_abort_replay(self.path)
+        self.assertEqual(self.lab.snapshot(),{k:report[k] for k in ("events","effects")})
 
 
 if __name__ == "__main__":
