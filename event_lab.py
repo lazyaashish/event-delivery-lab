@@ -13,6 +13,7 @@ from threading import Barrier
 MAX_ATTEMPTS = 3
 BASE_DELAY = 5
 MAX_DELAY = 8
+MAX_CLOCK_TICK = (1 << 63) - 1
 TOPICS = frozenset({"library-tour", "open-lab", "club-fair"})
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -35,6 +36,10 @@ class Conflict(Exception):
 
 class InjectedFailure(Exception):
     """Failure after effect insertion, before commit."""
+
+
+class ClockRangeError(ValueError):
+    """A retry would require an unrepresentable SQLite clock tick."""
 
 
 class Lab:
@@ -74,7 +79,7 @@ class Lab:
         return self.db.execute("SELECT MIN(due_at) FROM events WHERE status = 'pending'").fetchone()[0]
 
     def step(self, inject=lambda event_id, attempt: False, *, now=0):
-        if type(now) is not int or not 0 <= now <= (1 << 63) - 1 - MAX_DELAY:
+        if type(now) is not int or not 0 <= now <= MAX_CLOCK_TICK:
             raise ValueError("Expected a nonnegative integer clock tick within SQLite range")
         with self._transaction():
             selected = self.db.execute(
@@ -97,6 +102,10 @@ class Lab:
                 status = "done"
             self.db.execute("RELEASE effect_step")
             due_at = now + min(BASE_DELAY * (2 ** (attempt-1)), MAX_DELAY) if status == "pending" else 0
+            if due_at > MAX_CLOCK_TICK:
+                # Let the outer transaction roll back everything; do not
+                # silently truncate the delay or consume an attempt.
+                raise ClockRangeError("Retry due tick exceeds SQLite integer range; step rolled back")
             self.db.execute("UPDATE events SET status = ?,attempts = ?,due_at = ? WHERE event_id = ?",
                             (status,attempt,due_at,event_id))
             return {"event_id":event_id,"attempt":attempt,"status":status,"now":now,"next_due":due_at if status == "pending" else None}

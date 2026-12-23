@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from event_lab import Conflict, Lab, ReplayInvariantError, recovery_replay, process_abort_replay
+from event_lab import ClockRangeError, Conflict, Lab, ReplayInvariantError, recovery_replay, process_abort_replay
 
 
 class LabTest(unittest.TestCase):
@@ -116,6 +116,44 @@ class LabTest(unittest.TestCase):
         self.assertEqual(migrated.next_due(),0)
         self.assertEqual(migrated.step()["attempt"],2)
         self.assertEqual(len(migrated.snapshot()["effects"]),1)
+
+    def test_clock_boundary_persisted_retry_remains_reachable(self):
+        maximum = (1 << 63) - 1
+        self.lab.ingest("edge-a", "library-tour")
+        first = self.lab.step(lambda *_: True, now=maximum - 13)
+        self.assertEqual(first["next_due"], maximum - 8)
+        second = self.lab.step(lambda *_: True, now=maximum - 8)
+        self.assertEqual(second["next_due"], maximum)
+        checkpoint = self.lab.snapshot()
+        self.lab.close()
+        self.lab = Lab(self.path)
+        self.assertEqual(self.lab.snapshot(), checkpoint)
+        self.assertIsNone(self.lab.step(now=maximum - 1))
+        terminal = self.lab.step(lambda *_: True, now=maximum)
+        self.assertEqual((terminal["attempt"], terminal["status"], terminal["next_due"]), (3, "dead", None))
+        self.assertEqual(self.lab.snapshot()["effects"], [])
+        self.assertIsNone(self.lab.next_due())
+        self.lab.ingest("edge-b", "open-lab")
+        self.assertEqual(self.lab.step(now=maximum)["status"], "done")
+        self.assertEqual(self.lab.snapshot()["effects"], [{"event_id":"edge-b", "topic":"open-lab"}])
+
+    def test_clock_overflow_rejects_retry_without_committing_attempt(self):
+        maximum = (1 << 63) - 1
+        self.lab.ingest("overflow-a", "club-fair")
+        self.lab.step(lambda *_: True, now=maximum - 8)
+        due = self.lab.next_due()
+        self.assertEqual(due, maximum - 3)
+        before = self.lab.snapshot()
+        with self.assertRaisesRegex(ClockRangeError, "step rolled back"):
+            self.lab.step(lambda *_: True, now=due)
+        self.assertEqual(self.lab.snapshot(), before)
+        self.assertEqual(self.lab.next_due(), due)
+        self.assertFalse(self.lab.db.in_transaction)
+        self.lab.close()
+        self.lab = Lab(self.path)
+        self.assertEqual(self.lab.snapshot(), before)
+        self.assertEqual(self.lab.step(now=due)["attempt"], 2)
+        self.assertEqual(self.lab.snapshot()["effects"], [{"event_id":"overflow-a", "topic":"club-fair"}])
 
     def test_demo_command_and_replay(self):
         script = Path(__file__).with_name("event_lab.py")

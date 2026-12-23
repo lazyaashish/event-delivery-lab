@@ -51,6 +51,15 @@ CLI advances directly to the next due tick rather than sleeping or polling;
 preserves the schedule. A real worker would wait for the earliest due time
 or be woken by new work; no such worker is simulated here.
 
+The supported tick range is 0 through SQLite's signed integer maximum
+(`2**63 - 1`). A retry whose due tick would exceed that range raises
+`ClockRangeError` and rolls back the step, retaining its previous attempt
+count, due time and effect rows. The simulator does not clamp retry delays
+or mark an event dead merely because the clock is exhausted. A due event
+can still succeed or record its last allowed failure at the maximum tick.
+Regression tests reopen a retry due exactly at the maximum and check
+that an out-of-range reschedule leaves a previous checkpoint unchanged.
+
 ### Synthetic load/replay correctness run
 
 ```sh
