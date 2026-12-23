@@ -1,7 +1,7 @@
 """Assistant-authored local SQLite example. No notification is sent."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import re
@@ -49,8 +49,8 @@ class Lab:
                 self.db.execute("ALTER TABLE events ADD COLUMN due_at INTEGER NOT NULL DEFAULT 0 CHECK(due_at >= 0)")
 
     @contextmanager
-    def _transaction(self):
-        self.db.execute("BEGIN IMMEDIATE")
+    def _transaction(self, *, write=True):
+        self.db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         try:
             yield
             self.db.commit()
@@ -102,11 +102,15 @@ class Lab:
             return {"event_id":event_id,"attempt":attempt,"status":status,"now":now,"next_due":due_at if status == "pending" else None}
 
     def snapshot(self):
-        events = [dict(zip(("event_id","status","attempts","due_at"), r)) for r in self.db.execute(
-            "SELECT event_id,status,attempts,due_at FROM events ORDER BY event_id")]
-        effects = [dict(zip(("event_id","topic"), r)) for r in self.db.execute(
-            "SELECT event_id,topic FROM effects ORDER BY event_id")]
-        return {"events":events,"effects":effects}
+        # A single read transaction keeps both queries on the same SQLite
+        # snapshot even if a worker commits while the observer is reading.
+        # If the caller is already in a transaction, do not commit its work.
+        with nullcontext() if self.db.in_transaction else self._transaction(write=False):
+            events = [dict(zip(("event_id","status","attempts","due_at"), r)) for r in self.db.execute(
+                "SELECT event_id,status,attempts,due_at FROM events ORDER BY event_id")]
+            effects = [dict(zip(("event_id","topic"), r)) for r in self.db.execute(
+                "SELECT event_id,topic FROM effects ORDER BY event_id")]
+            return {"events":events,"effects":effects}
 
     def close(self):
         self.db.close()

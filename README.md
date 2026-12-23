@@ -124,3 +124,16 @@ the five dead events. Duplicate replay leaves this database unchanged.
 This exercises multiple local connections; the observed worker distribution
 is intentionally not a pass condition. It does not measure lock contention,
 throughput, fairness, multi-host behavior, storage failure or network delivery.
+
+### Observe a consistent database snapshot
+
+`snapshot()` reads event metadata and effect rows within one SQLite read
+transaction (or reuses the caller's existing transaction without committing
+it). A regression test enables WAL on a temporary demo file, commits an
+event using a separate connection precisely between the two SELECTs, and
+checks that the first observation still shows a pending event and no effect.
+The subsequent snapshot shows the completed event and one effect. Without
+the read transaction the observer could see a pending event and its already
+committed effect together, even though the worker's commit was atomic.
+This verifies a consistent local observation, not a new external delivery,
+isolation across multiple databases, or WAL durability benchmark.

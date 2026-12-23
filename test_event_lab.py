@@ -16,6 +16,42 @@ class LabTest(unittest.TestCase):
         self.lab = Lab(self.path)
         self.addCleanup(lambda: self.lab.close())
 
+    def test_snapshot_is_consistent_across_concurrent_commit(self):
+        # WAL allows a second connection to commit while a reader holds a
+        # historical snapshot. Trigger exactly between the two SELECTs.
+        self.assertEqual(self.lab.db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        writer = Lab(self.path)
+        self.addCleanup(writer.close)
+        writer.ingest("audit-a", "library-tour")
+        before = {"events": [{"event_id": "audit-a", "status": "pending",
+                              "attempts": 0, "due_at": 0}], "effects": []}
+        completed = []
+
+        def interleave(sql):
+            if sql.startswith("SELECT event_id,topic FROM effects") and not completed:
+                completed.append(writer.step())
+
+        self.lab.db.set_trace_callback(interleave)
+        try:
+            observed = self.lab.snapshot()
+        finally:
+            self.lab.db.set_trace_callback(None)
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0]["status"], "done")
+        self.assertEqual(observed, before)
+        self.assertEqual(self.lab.snapshot(), {
+            "events": [{"event_id": "audit-a", "status": "done", "attempts": 1, "due_at": 0}],
+            "effects": [{"event_id": "audit-a", "topic": "library-tour"}]})
+        self.assertFalse(self.lab.db.in_transaction)
+
+    def test_snapshot_does_not_commit_callers_transaction(self):
+        self.lab.db.execute("BEGIN IMMEDIATE")
+        self.lab.db.execute("INSERT INTO events(event_id,topic) VALUES (?,?)", ("local", "open-lab"))
+        self.assertEqual(len(self.lab.snapshot()["events"]), 1)
+        self.assertTrue(self.lab.db.in_transaction)
+        self.lab.db.rollback()
+        self.assertEqual(self.lab.snapshot(), {"events": [], "effects": []})
+
     def test_replay_and_id_conflict(self):
         self.assertEqual(self.lab.ingest("one","library-tour"),"inserted")
         self.assertEqual(self.lab.ingest("one","library-tour"),"duplicate")
