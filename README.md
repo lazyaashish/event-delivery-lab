@@ -105,3 +105,22 @@ attempt 1, commits one effect, and duplicate replay does not change it.
 
 This tests an abrupt **process exit** before commit, not storage-failure or
 power-loss durability, and not any guarantee about network delivery.
+
+### Drain with two local workers
+
+```sh
+python3 event_lab.py ./new-concurrent.sqlite --concurrent-replay
+```
+
+Two threads open independent SQLite connections to the same fresh demo file,
+synchronize at a barrier, and drain the ready events at each frozen logical
+tick. The harness waits for both workers to finish before advancing time.
+The fixed 20-event fixture expects 20, 0, 15, 0 and 10 committed attempts at
+ticks 0, 4, 5, 12 and 13. The full attempt trace is checked against an
+independently enumerated oracle (ignoring worker assignment), including
+terminal states, one effect for each of the 15 completed events and none for
+the five dead events. Duplicate replay leaves this database unchanged.
+
+This exercises multiple local connections; the observed worker distribution
+is intentionally not a pass condition. It does not measure lock contention,
+throughput, fairness, multi-host behavior, storage failure or network delivery.

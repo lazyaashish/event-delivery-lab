@@ -151,6 +151,26 @@ class LabTest(unittest.TestCase):
             process_abort_replay(self.path)
         self.assertEqual(self.lab.snapshot(),{k:report[k] for k in ("events","effects")})
 
+    def test_concurrent_two_worker_drain_and_fresh_guard(self):
+        script = Path(__file__).with_name("event_lab.py")
+        cmd = [sys.executable, script, self.path, "--concurrent-replay"]
+        report = json.loads(subprocess.check_output(cmd, text=True, timeout=30))
+        self.assertEqual(report["attempts_by_tick"], {"0":20,"4":0,"5":15,"12":0,"13":10})
+        self.assertEqual((report["workers"], report["unique_events"], report["attempts"],
+                          report["done"], report["dead"], report["effects"]), (2,20,45,15,5,15))
+        self.assertTrue(report["matches_frozen_trace"])
+        self.assertFalse(report["replay_changed_state"])
+        self.assertEqual(report["replay_attempts"], 0)
+        before = self.lab.snapshot()
+        self.assertEqual(len(before["effects"]), 15)
+        rejected = subprocess.run(cmd, text=True, capture_output=True, timeout=30)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("fresh database", rejected.stderr)
+        self.assertEqual(self.lab.snapshot(), before)
+        other = self.path.with_name("second.sqlite")
+        cmd[2] = other
+        self.assertEqual(report, json.loads(subprocess.check_output(cmd, text=True, timeout=30)))
+
 
 if __name__ == "__main__":
     unittest.main()

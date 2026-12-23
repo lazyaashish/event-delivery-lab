@@ -1,5 +1,6 @@
 """Assistant-authored local SQLite example. No notification is sent."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -7,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from threading import Barrier
 
 MAX_ATTEMPTS = 3
 BASE_DELAY = 5
@@ -318,6 +320,89 @@ Lab(sys.argv[1]).step(abort_after_effect)
             "snapshot_after_abort":reopened,"completed":completed,"duplicate_replay_unchanged":True,**final}
 
 
+def concurrent_replay(path):
+    """Two independently opened SQLite connections drain a fixed workload.
+
+    Logical tick phases are coordinated by the test harness; no real-time
+    scheduler or external effects are used.
+    """
+    fixtures = [(f"race-{i:02d}", sorted(TOPICS)[i % len(TOPICS)])
+                for i in range(20)]
+
+    def inject(eid, attempt):
+        scenario = int(eid.rsplit("-", 1)[1]) % 4
+        return scenario == 3 or attempt <= scenario
+
+    lab = Lab(path)
+    try:
+        if lab.snapshot()["events"]:
+            raise ReplayInvariantError("Concurrent replay requires a fresh database")
+        for eid, topic in fixtures:
+            lab.ingest(eid, topic)
+    finally:
+        lab.close()
+
+    traces = []
+    for now in (0, 4, 5, 12, 13):
+        ready = Barrier(2, timeout=10)
+
+        def drain():
+            worker = Lab(path)
+            try:
+                ready.wait()
+                steps = []
+                for _ in range(len(fixtures) + 1):
+                    step = worker.step(inject, now=now)
+                    if step is None:
+                        return steps
+                    steps.append(step)
+                raise ReplayInvariantError("Concurrent phase exceeded attempt bound")
+            finally:
+                worker.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(drain), pool.submit(drain)
+            phase = first.result() + second.result()
+        # No assumption about which worker gets any specific event.
+        traces.extend(sorted(phase, key=lambda step: step["event_id"]))
+
+    expected_trace, expected_events, expected_effects = [], [], []
+    for i, (eid, topic) in enumerate(fixtures):
+        scenario = i % 4
+        times = (0,) if scenario == 0 else (0, 5) if scenario == 1 else (0, 5, 13)
+        terminal = "dead" if scenario == 3 else "done"
+        for attempt, tick in enumerate(times, 1):
+            status = terminal if attempt == len(times) else "pending"
+            expected_trace.append({"event_id": eid, "attempt": attempt,
+                                   "status": status, "now": tick,
+                                   "next_due": (5 if tick == 0 else 13) if status == "pending" else None})
+        expected_events.append({"event_id": eid, "status": terminal,
+                                "attempts": len(times), "due_at": 0})
+        if terminal == "done":
+            expected_effects.append({"event_id": eid, "topic": topic})
+    expected_trace.sort(key=lambda step: (step["now"], step["event_id"]))
+    lab = Lab(path)
+    try:
+        if (traces != expected_trace
+                or lab.snapshot() != {"events": expected_events, "effects": expected_effects}
+                or lab.next_due() is not None):
+            raise ReplayInvariantError("Concurrent drain diverged from frozen fixture")
+        final = lab.snapshot()
+        if (any(lab.ingest(eid, topic) != "duplicate" for eid, topic in fixtures)
+                or lab.step(now=13) is not None or lab.snapshot() != final):
+            raise ReplayInvariantError("Concurrent replay changed terminal state")
+    finally:
+        lab.close()
+    return {"mode": "synthetic two-worker drain; no notifications sent",
+            "workers": 2, "unique_events": len(fixtures),
+            "attempts_by_tick": {str(tick): sum(step["now"] == tick for step in traces)
+                                 for tick in (0, 4, 5, 12, 13)},
+            "attempts": len(traces), "done": len(expected_effects),
+            "dead": len(fixtures) - len(expected_effects),
+            "effects": len(expected_effects), "replay_attempts": 0,
+            "matches_frozen_trace": True, "replay_changed_state": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("database",type=Path,help="local demo SQLite file; re-run to replay")
@@ -328,9 +413,13 @@ def main():
                            help="verify a mid-schedule close and reopen in a fresh database")
     scenarios.add_argument("--process-abort-replay",action="store_true",
                            help="abort a demo subprocess inside a transaction, then recover")
+    scenarios.add_argument("--concurrent-replay", action="store_true",
+                           help="check two local SQLite workers against a frozen trace")
     args = parser.parse_args()
     try:
-        if args.process_abort_replay:
+        if args.concurrent_replay:
+            result = concurrent_replay(args.database)
+        elif args.process_abort_replay:
             result = process_abort_replay(args.database)
         elif args.recovery_replay:
             result = recovery_replay(args.database)
